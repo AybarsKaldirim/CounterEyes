@@ -29,7 +29,7 @@ Requirements: JDK 11+ (`javac`, `java`, `keytool`), Android SDK with `build-tool
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -Sdk "C:\Android\sdk"
-adb install -r .\build-<timestamp>\Counter-Eyes-1.1.0.apk
+adb install -r .\build-<timestamp>\Counter-Eyes-1.1.1.apk
 ```
 
 Details and troubleshooting: [docs/BUILD.md](docs/BUILD.md).

@@ -79,6 +79,9 @@ const CFG = {
   followLerp: 0.34,        // takip yumuşaklığı (0-1)
   saccadeLerp: 0.055,
   detectEveryMs: 55,       // yüz tespit sıklığı
+  idleDetectEveryMs: 220,  // uzun süre yüz yokken seyrek tara (ısı/CPU)
+  idleDetectAfterS: 8,     // bu kadar yüz görülmezse seyrek taramaya geç
+  camStaleMs: 3000,        // kare bu kadar ilerlemezse kamerayı yeniden aç
   faceLockGraceMs: 850,   // kısa kayıpta hedefi koru
   predictS: 0.10,          // bakış hedefini ileri taşıma (saniye)
 
@@ -392,7 +395,8 @@ function connectBridge() {
     status(text) { bridgeState = text; },
     runtime() {
       return { fps: stat.fps, inferenceMs: stat.detMs, model: stat.model,
-        audio: robotVoice.context?.state || 'off', hasFace: Boolean(state.face) };
+        audio: robotVoice.context?.state || 'off', hasFace: Boolean(state.face),
+        cam: camReady ? stat.cam : 'off', camRestarts };
     },
     enableAudio() {
       robotVoice.unlock().then(() => {
@@ -454,7 +458,7 @@ const stat = { model: 'off', face: false, detMs: 0, fps: 0, cam: '', err: '' };
 let frameCount = 0, fpsAt = 0;
 
 async function initCamera() {
-  if (camStarting) return;
+  if (camStarting || camReady) return;
   camStarting = true;
   try {
     stream = await navigator.mediaDevices.getUserMedia({
@@ -471,15 +475,70 @@ async function initCamera() {
       setTimeout(r, 1500);
     });
     camReady = true;
+    camFrameT = -1;
+    camFrameAt = performance.now();
+    camRetryDelay = 2000;
+    if (stat.model !== 'error') stat.err = '';
     stat.cam = video.videoWidth + '×' + video.videoHeight;
     console.log('[cam] hazır', stat.cam);
     if (!landmarker) await loadModel();
   } catch (err) {
+    try { stream?.getTracks().forEach((t) => t.stop()); } catch {}
+    stream = null;
+    camReady = false;
     stat.err = (err?.name || 'hata');
-    console.warn('[cam]', err);
+    console.warn('[cam]', err?.name || err, err?.message || '');
   } finally {
     camStarting = false;
     statusTick(true);
+  }
+}
+
+/* Kamera bekçisi: ekran kapanınca Android kamerayı uygulamadan geri alır.
+   Eskiden sayfa son donmuş kareyi izlemeye devam ediyordu (sabah "yüz tanımıyor",
+   gözler boşluğa kilitli). Kare ilerlemezse veya iz biterse kamerayı yeniden aç. */
+let camFrameT = -1, camFrameAt = 0, camCheckAt = 0;
+let camRetryAt = 1500, camRetryDelay = 2000, camRestarts = 0, camManualOff = false;
+
+function stopCamera(reason) {
+  try { stream?.getTracks().forEach((t) => t.stop()); } catch {}
+  stream = null;
+  if (video) { try { video.pause(); video.srcObject = null; } catch {} }
+  video = null;
+  camReady = false;
+  stat.face = false; stat.cam = '';
+  state.face = null;
+  lockedFace = null;
+  console.warn('[cam] kapatıldı: ' + reason);
+  statusTick(true);
+}
+
+function cameraWatchdog(now) {
+  if (now - camCheckAt < 1000) return;
+  camCheckAt = now;
+  if (camStarting || camManualOff) return;
+  if (!camReady) {
+    if (now < camRetryAt) return;
+    camRetryAt = now + camRetryDelay;
+    camRetryDelay = Math.min(30000, camRetryDelay * 2);
+    camRestarts++;
+    console.log('[cam] yeniden açılıyor #' + camRestarts);
+    initCamera();
+    return;
+  }
+  const track = stream?.getVideoTracks()[0];
+  let why = '';
+  if (!track || track.readyState !== 'live') {
+    why = 'kamera izi bitti';
+  } else {
+    const ct = video.currentTime;
+    if (ct !== camFrameT) { camFrameT = ct; camFrameAt = now; }
+    else if (now - camFrameAt > CFG.camStaleMs) why = 'kare ' + Math.round((now - camFrameAt) / 1000) + ' sn donuk';
+  }
+  if (why) {
+    stopCamera(why);
+    camRetryAt = now + 300;
+    camRetryDelay = 2000;
   }
 }
 
@@ -585,8 +644,9 @@ let lastDetLog = 0;
 let lockedFace = null;
 let lockedFaceAt = 0;
 function detectFace(now) {
-  if (!landmarker || !camReady) return;
-  if (now - lastDetect < CFG.detectEveryMs) return;
+  if (!landmarker || !camReady || !video) return;
+  const idle = state.t - state.faceSeenAt > CFG.idleDetectAfterS;
+  if (now - lastDetect < (idle ? CFG.idleDetectEveryMs : CFG.detectEveryMs)) return;
   if (video.readyState < 2 || !video.videoWidth) return;
   lastDetect = now;
   let res;
@@ -1246,6 +1306,7 @@ function frame(now) {
     frameCount = 0;
     fpsAt = now;
   }
+  cameraWatchdog(now);
   detectFace(now);
   update(dt);
   draw(now);
@@ -1337,11 +1398,10 @@ window.addEventListener('keydown', (e) => {
   const k = e.key.toLowerCase();
   if (k === 'c') {
     if (camReady) {
-      stream?.getTracks().forEach((t) => t.stop());
-      camReady = false; stat.face = false; state.face = null;
-      lockedFace = null;
-      statusTick(true);
+      camManualOff = true;
+      stopCamera('elle kapatıldı');
     } else {
+      camManualOff = false;
       initCamera();
     }
   }

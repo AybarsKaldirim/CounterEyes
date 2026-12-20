@@ -4,8 +4,8 @@
 # Gerekli: Android SDK (build-tools 35.0.0 + platforms/android-35), JDK 11+ (javac/java/keytool), Python 3.
 param(
     [string]$Sdk = $env:ANDROID_HOME,
-    [string]$VersionName = '1.1.0',
-    [int]$VersionCode = 10,
+    [string]$VersionName = '1.1.1',
+    [int]$VersionCode = 11,
     [string]$OutName = 'Counter-Eyes'
 )
 $ErrorActionPreference = 'Stop'
