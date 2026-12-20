@@ -396,7 +396,8 @@ function connectBridge() {
     runtime() {
       return { fps: stat.fps, inferenceMs: stat.detMs, model: stat.model,
         audio: robotVoice.context?.state || 'off', hasFace: Boolean(state.face),
-        cam: camReady ? stat.cam : 'off', camRestarts };
+        cam: camReady ? stat.cam : 'off', camRestarts,
+        detect: faceWorker.state === 'ready' ? 'worker-' + faceWorker.delegate : 'main' };
     },
     enableAudio() {
       robotVoice.unlock().then(() => {
@@ -481,7 +482,8 @@ async function initCamera() {
     if (stat.model !== 'error') stat.err = '';
     stat.cam = video.videoWidth + '×' + video.videoHeight;
     console.log('[cam] hazır', stat.cam);
-    if (!landmarker) await loadModel();
+    if (faceWorker.state === 'off' && !startFaceWorker()) faceWorker.state = 'failed';
+    if (faceWorker.state === 'failed' && !landmarker && stat.model !== 'loading') await loadModel();
   } catch (err) {
     try { stream?.getTracks().forEach((t) => t.stop()); } catch {}
     stream = null;
@@ -643,25 +645,130 @@ function lookAt(t) {
 let lastDetLog = 0;
 let lockedFace = null;
 let lockedFaceAt = 0;
-function detectFace(now) {
-  if (!landmarker || !camReady || !video) return;
+function logDetError(now, err) {
+  detErrors++;
+  if (now - lastDetLog > 3000) {
+    lastDetLog = now;
+    console.warn('[detect]', err?.message || err, 'hata sayısı', detErrors);
+  }
+}
+
+function detectDue(now) {
   const idle = state.t - state.faceSeenAt > CFG.idleDetectAfterS;
-  if (now - lastDetect < (idle ? CFG.idleDetectEveryMs : CFG.detectEveryMs)) return;
-  if (video.readyState < 2 || !video.videoWidth) return;
+  if (now - lastDetect < (idle ? CFG.idleDetectEveryMs : CFG.detectEveryMs)) return false;
+  return video.readyState >= 2 && video.videoWidth > 0;
+}
+
+/* Tespit worker'ı: detectForVideo ana thread'i 50-100 ms bloke ediyordu (FPS 16-21).
+   Worker açılamazsa / takılırsa eski ana thread yoluna düşer. ?noworker ile kapatılır. */
+const faceWorker = { w: null, state: 'off', busy: false, id: 0, need: null, sentAt: 0, delegate: '', probeAt: 0 };
+
+function startFaceWorker() {
+  if (QS.has('noworker') || typeof Worker === 'undefined' || typeof createImageBitmap !== 'function') return false;
+  try {
+    faceWorker.w = new Worker('/vendor/face-worker.js');
+  } catch (err) {
+    console.warn('[model] worker açılamadı', err?.message || err);
+    return false;
+  }
+  faceWorker.state = 'loading';
+  stat.model = 'loading';
+  const failTimer = setTimeout(() => faceWorkerFail('20 sn içinde hazır olmadı'), 20000);
+  faceWorker.w.onmessage = (e) => {
+    const m = e.data;
+    if (m.type === 'result') { onWorkerResult(m); return; }
+    clearTimeout(failTimer);
+    if (m.type === 'ready') {
+      faceWorker.state = 'ready';
+      faceWorker.need = m.need;
+      faceWorker.delegate = m.delegate;
+      stat.model = 'ready';
+      console.log('[model] worker hazır (' + m.delegate + ')');
+      statusTick(true);
+    } else if (m.type === 'error') {
+      faceWorkerFail(m.message);
+    }
+  };
+  faceWorker.w.onerror = (e) => { clearTimeout(failTimer); faceWorkerFail(e.message || 'worker hatası'); };
+  faceWorker.w.postMessage({ type: 'init' });
+  return true;
+}
+
+function faceWorkerFail(why) {
+  if (faceWorker.state === 'failed') return;
+  console.warn('[model] worker kullanılamadı: ' + why + ' → ana thread');
+  try { faceWorker.w?.terminate(); } catch {}
+  faceWorker.w = null;
+  faceWorker.state = 'failed';
+  faceWorker.busy = false;
+  if (!landmarker) loadModel();
+}
+
+function detectViaWorker(now) {
+  if (faceWorker.busy) {
+    if (now - faceWorker.sentAt > 5000) faceWorkerFail('5 sn yanıt yok');
+    return;
+  }
+  if (!detectDue(now)) return;
+  lastDetect = now;
+  faceWorker.busy = true;
+  faceWorker.sentAt = now;
+  const id = ++faceWorker.id;
+  const probe = now - faceWorker.probeAt > 10000;
+  if (probe) faceWorker.probeAt = now;
+  createImageBitmap(video).then((bitmap) => {
+    if (!faceWorker.w) { bitmap.close(); return; }
+    faceWorker.w.postMessage({ type: 'frame', id, ts: performance.now(), bitmap, probe }, [bitmap]);
+  }).catch((err) => {
+    faceWorker.busy = false;
+    logDetError(performance.now(), err);
+  });
+}
+
+function onWorkerResult(m) {
+  faceWorker.busy = false;
+  const now = performance.now();
+  stat.detMs = Math.round(m.ms);
+  if (m.luma !== null && m.luma !== undefined) {
+    console.log('[detect] worker kare ' + m.size + ' parlaklık=' + m.luma + ' yüz=' + (m.faces?.length || 0) + ' ' + Math.round(m.ms) + ' ms');
+  }
+  if (m.err) { logDetError(now, m.err); return; }
+  if (!camReady) return; // bu arada kamera düştüyse eski kareyi işleme
+  const need = faceWorker.need;
+  const faces = (m.faces || []).map((f) => {
+    const lm = [];
+    need.forEach((i, k) => { lm[i] = { x: f.pts[k * 2], y: f.pts[k * 2 + 1] }; });
+    return { minX: f.minX, maxX: f.maxX, minY: f.minY, maxY: f.maxY, lm };
+  });
+  applyFaces(faces, now);
+}
+
+function detectFace(now) {
+  if (!camReady || !video) return;
+  if (faceWorker.state === 'ready') { detectViaWorker(now); return; }
+  if (!landmarker || !detectDue(now)) return;
   lastDetect = now;
   let res;
   const t0 = performance.now();
   try {
     res = landmarker.detectForVideo(video, Math.round(now));
   } catch (err) {
-    detErrors++;
-    if (now - lastDetLog > 3000) {
-      lastDetLog = now;
-      console.warn('[detect]', err?.message || err, 'hata sayısı', detErrors);
-    }
+    logDetError(now, err);
     return;
   }
   stat.detMs = Math.round(performance.now() - t0);
+  const faces = (res?.faceLandmarks || []).map((lm) => {
+    let minX = 1, maxX = 0, minY = 1, maxY = 0;
+    for (const p of lm) {
+      if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
+    }
+    return { minX, maxX, minY, maxY, lm };
+  });
+  applyFaces(faces, now);
+}
+
+function applyFaces(faces, now) {
   if (lockedFace && now - lockedFaceAt >= CFG.faceLockGraceMs) {
     lockedFace = null;
     console.log('[face-lock] hedef bırakıldı');
@@ -669,12 +776,7 @@ function detectFace(now) {
 
   let best = null;
   let bestCost = Infinity;
-  for (const lm of res?.faceLandmarks || []) {
-    let minX = 1, maxX = 0, minY = 1, maxY = 0;
-    for (const p of lm) {
-      if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
-      if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
-    }
+  for (const { minX, maxX, minY, maxY, lm } of faces) {
     const w = maxX - minX;
     const h = maxY - minY;
     if (w <= 0 || h <= 0) continue;

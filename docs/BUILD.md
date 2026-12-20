@@ -22,7 +22,7 @@ Optional parameters: `-VersionName 1.2.0 -VersionCode 11 -OutName Counter-Eyes`.
 Output:
 
 ```
-build-<yyyyMMdd-HHmmss-fff>/Counter-Eyes-1.1.1.apk
+build-<yyyyMMdd-HHmmss-fff>/Counter-Eyes-1.2.0.apk
 SHA256=...
 ```
 
@@ -40,7 +40,7 @@ If `-Sdk` is omitted the script tries `%ANDROID_HOME%`, `%LOCALAPPDATA%\Android\
 ## Install / update
 
 ```bash
-adb install -r build-<timestamp>/Counter-Eyes-1.1.1.apk
+adb install -r build-<timestamp>/Counter-Eyes-1.2.0.apk
 adb shell am start -n com.countereyes.app/.MainActivity
 ```
 
